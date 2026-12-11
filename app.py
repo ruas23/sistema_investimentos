@@ -6,6 +6,7 @@ from parser_xml import parse_anbima_xmls
 from parser_erp import parse_erp_posicao
 from cadastro_ativos import classificar_posicoes
 from politicas_2027 import SEGMENTOS_ORDEM, obter_politica_plano, calcular_risco_carteira
+from loader_rede import buscar_arquivos_por_data
 
 st.set_page_config(
     page_title="Sistema de Investimentos - PREVISC",
@@ -24,42 +25,85 @@ if "xml_uploader_key" not in st.session_state:
 
 st.title("📊 Sistema de Acompanhamento de Investimentos")
 
+if "rede_xml_paths" not in st.session_state:
+    st.session_state.rede_xml_paths = []
+if "rede_erp_path" not in st.session_state:
+    st.session_state.rede_erp_path = None
+if "rede_msg" not in st.session_state:
+    st.session_state.rede_msg = ""
+
 # --- SIDEBAR: UPLOAD ---
 with st.sidebar:
     st.header("1. Importação de Dados")
+
+    # Upload manual de XMLs
     xml_files = st.file_uploader(
-        "XMLs dos Planos (ANBIMA 4.01)",
+        "XMLs dos Planos (Upload Manual)",
         type=["xml"],
         accept_multiple_files=True,
         key=f"xml_uploader_{st.session_state.xml_uploader_key}",
     )
 
-    if xml_files:
+    if xml_files or st.session_state.rede_xml_paths:
         if st.button("🗑️ Limpar todos os XMLs", use_container_width=True):
             st.session_state.xml_uploader_key += 1
+            st.session_state.rede_xml_paths = []
+            st.session_state.rede_erp_path = None
+            st.session_state.rede_msg = ""
             st.rerun()
 
+    # Busca automática por data (Rede P:)
+    st.markdown("**Ou carregar da Rede (P:) por data:**")
+    col_dt, col_btn = st.columns([2, 1])
+    with col_dt:
+        data_input = st.text_input(
+            "Data (DD/MM/AAAA)",
+            placeholder="03/12/2026",
+            label_visibility="collapsed",
+        )
+    with col_btn:
+        btn_ir = st.button("Ir", use_container_width=True)
+
+    if btn_ir and data_input:
+        xmls_rede, erp_rede, msg_rede = buscar_arquivos_por_data(data_input)
+        st.session_state.rede_xml_paths = xmls_rede
+        st.session_state.rede_erp_path = erp_rede
+        st.session_state.rede_msg = msg_rede
+
+    if st.session_state.rede_msg:
+        if st.session_state.rede_xml_paths:
+            st.success(st.session_state.rede_msg)
+        else:
+            st.warning(st.session_state.rede_msg)
+
+    st.divider()
+
+    # Upload manual do ERP (agora aceita .xlsx e .pdf)
     erp_pos_file = st.file_uploader(
-        "Posição da Cota - ERP (.xlsx)",
-        type=["xlsx"],
-        help="Relatório 'Posição da Cota - Analítico' para somar Empréstimos e contas do ERP.",
+        "Posição da Cota - ERP (.xlsx ou .pdf)",
+        type=["xlsx", "pdf"],
+        help="Aceita o Excel analítico ou o PDF 'Patrimônio Cota por Plano-Perfil-Submassa'.",
     )
 
-if not xml_files:
-    st.info("Faça o upload dos arquivos XML na barra lateral para iniciar.")
+# Define qual fonte de XML usar (manual tem prioridade se preenchido)
+xml_fonte = xml_files if xml_files else st.session_state.rede_xml_paths
+if not xml_fonte:
+    st.info("Faça o upload dos arquivos XML ou digite uma data na barra lateral e clique em **Ir**.")
     st.stop()
 
 # 1. Processa XMLs
-df_pos_raw, df_headers = parse_anbima_xmls(xml_files)
+df_pos_raw, df_headers = parse_anbima_xmls(xml_fonte)
 
-# 2. Processa ERP (se enviado) e concatena Empréstimos
+# 2. Processa ERP (manual tem prioridade; senão usa o PDF encontrado na rede)
 df_erp_contas = pd.DataFrame()
 data_erp_str = "Não carregado"
+erp_fonte = erp_pos_file if erp_pos_file is not None else st.session_state.rede_erp_path
 
-if erp_pos_file is not None:
-    df_erp_contas, df_emp, data_erp_str = parse_erp_posicao(erp_pos_file)
+if erp_fonte is not None:
+    df_erp_contas, df_emp, data_erp_str = parse_erp_posicao(erp_fonte)
     if not df_emp.empty:
         df_pos_raw = pd.concat([df_pos_raw, df_emp], ignore_index=True)
+
 
 # 3. Classifica todos os ativos pelo cadastro interno
 df_pos = classificar_posicoes(df_pos_raw)
