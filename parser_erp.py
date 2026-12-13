@@ -10,7 +10,6 @@ def _to_float_br(val) -> float:
     if isinstance(val, (int, float)):
         return float(val)
     s = str(val).strip()
-    # Formato brasileiro: 1.234.567,89 -> 1234567.89
     if "," in s:
         s = s.replace(".", "").replace(",", ".")
     try:
@@ -20,7 +19,7 @@ def _to_float_br(val) -> float:
 
 
 def _normalizar_perfil(nome: str) -> str:
-    """Corrige pequenas variações de espaço que o ERP gera no PDF."""
+    """Corrige variações de espaço que o ERP gera no PDF."""
     nome = re.sub(r"\s+", " ", nome).strip()
     ajustes = {
         "FIESCPREVARROJADO": "FIESCPREV ARROJADO",
@@ -67,13 +66,21 @@ def _montar_saida_erp(rows: list, cur_data: str) -> tuple[pd.DataFrame, pd.DataF
 
 def _parse_erp_pdf(file_obj) -> tuple[pd.DataFrame, pd.DataFrame, str]:
     """Lê o PDF 'Patrimônio Cota por Plano-Perfil-Submassa' eliminando páginas duplicadas."""
+    if hasattr(file_obj, "seek"):
+        file_obj.seek(0)
+
     reader = PdfReader(file_obj)
     rows = []
     cur_data = ""
 
-    # Regex para capturar linha de conta: 08.00.00 NOME ... 3 valores numéricos + %
-    padrao_conta = re.compile(
-        r"(\d{2}\.\d{2}\.\d{2})\s+(.+?)\s+(-?[\d\.]+,\d{2})\s+(-?[\d\.]+,\d{2})\s+(-?[\d\.]+,\d{2})\s+(-?[\d\.]+,\d{2}%)"
+    # Formato padrão extraído pelo pypdf no relatório Trust:
+    # SaldoAtual + Movimento + SaldoAnterior + CodConta + NomeConta + %
+    padrao_trust = re.compile(
+        r"^(-?[\d\.]+,\d{2})\s*(-?[\d\.]+,\d{2})\s*(-?[\d\.]+,\d{2})\s*(\d{2}\.\d{2}\.\d{2})\s+(.+?)\s+(-?[\d\.]+,\d{2}%)$"
+    )
+    # Fallback caso algum PDF venha na ordem direta (CodConta + Nome + 3 valores + %)
+    padrao_direto = re.compile(
+        r"^(\d{2}\.\d{2}\.\d{2})\s+(.+?)\s+(-?[\d\.]+,\d{2})\s+(-?[\d\.]+,\d{2})\s+(-?[\d\.]+,\d{2})\s+(-?[\d\.]+,\d{2}%)$"
     )
 
     for page in reader.pages:
@@ -81,43 +88,58 @@ def _parse_erp_pdf(file_obj) -> tuple[pd.DataFrame, pd.DataFrame, str]:
         if not texto.strip():
             continue
 
-        m_perfil = re.search(r"Perfil\s+([^\n]+)", texto)
-        m_plano = re.search(r"Plano/Empresa\s+([^\n]+)", texto)
-        m_data = re.search(r"Referência\s+(\d{2}/\d{2}/\d{4})", texto)
-
-        if m_data and not cur_data:
-            cur_data = m_data.group(1)
-
-        if not m_perfil or not m_plano:
-            continue
-
-        perfil = _normalizar_perfil(m_perfil.group(1))
-        plano_emp = m_plano.group(1).strip().upper()
+        lines = [l.strip() for l in texto.splitlines() if l.strip()]
 
         # REGRA ANTI-DUPLICIDADE:
         # Mantém apenas as páginas de "PLANO CONSOLIDADO/EMPRESA CONSOLIDADA"
-        # (exclui duplicatas "/PREVISC" e consolidações intermediárias por plano)
-        if "PLANO CONSOLIDADO/EMPRESA CONSOLIDADA" not in plano_emp:
+        if not any("PLANO CONSOLIDADO/EMPRESA CONSOLIDADA" in l.upper() for l in lines):
             continue
 
-        data_pg = m_data.group(1) if m_data else cur_data
+        m_perfil = re.search(r"Perfil\s+([^\n]+)", texto)
+        m_data = re.search(r"Referência\s+(\d{2}/\d{2}/\d{4})", texto)
 
-        for m in padrao_conta.finditer(texto):
-            rows.append({
-                "data_ref": data_pg,
-                "perfil_erp": perfil,
-                "cod_conta": m.group(1),
-                "conta": m.group(2).strip(),
-                "saldo_anterior": _to_float_br(m.group(3)),
-                "movimento": _to_float_br(m.group(4)),
-                "saldo_atual": _to_float_br(m.group(5)),
-            })
+        if not m_perfil:
+            continue
+
+        perfil = _normalizar_perfil(m_perfil.group(1))
+        data_pg = m_data.group(1) if m_data else cur_data
+        if data_pg and not cur_data:
+            cur_data = data_pg
+
+        for line in lines:
+            m = padrao_trust.match(line)
+            if m:
+                rows.append({
+                    "data_ref": data_pg,
+                    "perfil_erp": perfil,
+                    "cod_conta": m.group(4),
+                    "conta": re.sub(r"\s+", " ", m.group(5)).strip(),
+                    "saldo_atual": _to_float_br(m.group(1)),
+                    "movimento": _to_float_br(m.group(2)),
+                    "saldo_anterior": _to_float_br(m.group(3)),
+                })
+                continue
+
+            m2 = padrao_direto.match(line)
+            if m2:
+                rows.append({
+                    "data_ref": data_pg,
+                    "perfil_erp": perfil,
+                    "cod_conta": m2.group(1),
+                    "conta": re.sub(r"\s+", " ", m2.group(2)).strip(),
+                    "saldo_anterior": _to_float_br(m2.group(3)),
+                    "movimento": _to_float_br(m2.group(4)),
+                    "saldo_atual": _to_float_br(m2.group(5)),
+                })
 
     return _montar_saida_erp(rows, cur_data)
 
 
 def _parse_erp_xlsx(file_obj) -> tuple[pd.DataFrame, pd.DataFrame, str]:
     """Lê o Excel 'Posição da Cota - Analítico'."""
+    if hasattr(file_obj, "seek"):
+        file_obj.seek(0)
+
     df_raw = pd.read_excel(file_obj, sheet_name=0, header=None)
     rows = []
     cur_perfil = None

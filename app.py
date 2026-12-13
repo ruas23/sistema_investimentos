@@ -6,9 +6,10 @@ import plotly.express as px
 import plotly.graph_objects as go
 from parser_xml import parse_anbima_xmls
 from parser_erp import parse_erp_posicao
-from cadastro_ativos import classificar_posicoes
+from cadastro_ativos import classificar_posicoes, MODALIDADES_ORDEM
 from politicas_2027 import SEGMENTOS_ORDEM, obter_politica_plano, calcular_risco_carteira
 from loader_rede import buscar_arquivos_por_data
+from tema_previsc import aplicar_tema_previsc, render_cabecalho, CORES_SEGMENTO
 
 st.set_page_config(
     page_title="Sistema de Investimentos - PREVISC",
@@ -16,21 +17,18 @@ st.set_page_config(
     layout="wide",
 )
 
-from tema_previsc import aplicar_tema_previsc, render_cabecalho, CORES_SEGMENTO
-
 aplicar_tema_previsc()
 render_cabecalho("PREVISC — Sistema de Investimentos")
 
-
 if "xml_uploader_key" not in st.session_state:
     st.session_state.xml_uploader_key = 0
-
 if "rede_xml_paths" not in st.session_state:
     st.session_state.rede_xml_paths = []
 if "rede_erp_path" not in st.session_state:
     st.session_state.rede_erp_path = None
 if "rede_msg" not in st.session_state:
     st.session_state.rede_msg = ""
+
 
 @st.cache_data(show_spinner="Lendo XMLs dos planos...")
 def carregar_xmls_cached(itens: tuple):
@@ -54,11 +52,11 @@ def carregar_erp_cached(item: tuple):
         fonte.name = item[1]
     return parse_erp_posicao(fonte)
 
+
 # --- SIDEBAR: UPLOAD ---
 with st.sidebar:
     st.header("1. Importação de Dados")
 
-    # Upload manual de XMLs
     xml_files = st.file_uploader(
         "XMLs dos Planos (Upload Manual)",
         type=["xml"],
@@ -74,7 +72,6 @@ with st.sidebar:
             st.session_state.rede_msg = ""
             st.rerun()
 
-    # Busca automática por data (Rede P:)
     st.markdown("**Ou carregar da Rede (P:) por data:**")
     col_dt, col_btn = st.columns([2, 1])
     with col_dt:
@@ -100,20 +97,17 @@ with st.sidebar:
 
     st.divider()
 
-    # Upload manual do ERP (agora aceita .xlsx e .pdf)
     erp_pos_file = st.file_uploader(
         "Posição da Cota - ERP (.xlsx ou .pdf)",
         type=["xlsx", "pdf"],
         help="Aceita o Excel analítico ou o PDF 'Patrimônio Cota por Plano-Perfil-Submassa'.",
     )
 
-# Define qual fonte de XML usar (manual tem prioridade se preenchido)
 xml_fonte = xml_files if xml_files else st.session_state.rede_xml_paths
 if not xml_fonte:
     st.info("Faça o upload dos arquivos XML ou digite uma data na barra lateral e clique em **Ir**.")
     st.stop()
 
-# 1. Processa XMLs
 # 1. Processa XMLs (com cache)
 if xml_files:
     itens_xml = tuple(("bytes", f.name, f.getvalue()) for f in xml_files)
@@ -141,7 +135,7 @@ elif st.session_state.rede_erp_path is not None:
     df_erp_contas, df_emp, data_erp_str = carregar_erp_cached(item_erp)
     if not df_emp.empty:
         df_pos_raw = pd.concat([df_pos_raw, df_emp], ignore_index=True)
-        
+
 # 3. Classifica todos os ativos pelo cadastro interno
 df_pos = classificar_posicoes(df_pos_raw)
 
@@ -149,24 +143,63 @@ sem_cadastro = df_pos[df_pos["Segmento"].isna()]["isin"].unique()
 if len(sem_cadastro) > 0:
     st.warning(f"⚠️ {len(sem_cadastro)} ISIN(s) sem cadastro em `cadastro_ativos.py`: {', '.join(sem_cadastro)}")
 
-
-
-
 # --- SIDEBAR: FILTROS ---
 with st.sidebar:
     st.header("2. Filtros")
-    planos_disp = ["PREVISC (Consolidado)"] + sorted(df_pos["plano_xml"].dropna().unique().tolist())
-    plano_sel = st.selectbox("Plano", planos_disp)
 
-    df_plano = df_pos if plano_sel == "PREVISC (Consolidado)" else df_pos[df_pos["plano_xml"] == plano_sel]
+    # 2.1 Modalidade (CD, CV, BD, PGA)
+    mods_presentes = [m for m in MODALIDADES_ORDEM if m in df_pos["Modalidade"].unique()]
+    if "Outros" in df_pos["Modalidade"].unique():
+        mods_presentes.append("Outros")
 
+    mods_sel = st.multiselect(
+        "Modalidade",
+        options=mods_presentes,
+        default=mods_presentes,
+    )
+    df_mod = df_pos[df_pos["Modalidade"].isin(mods_sel)] if mods_sel else df_pos
+
+    # 2.2 Planos (seleção múltipla; vazio = todos os planos da modalidade)
+    planos_disp = sorted(df_mod["plano_xml"].dropna().unique().tolist())
+    planos_sel = st.multiselect(
+        "Planos",
+        options=planos_disp,
+        default=[],
+        placeholder="Todos os planos (Consolidado)",
+    )
+    df_plano = df_mod[df_mod["plano_xml"].isin(planos_sel)] if planos_sel else df_mod
+
+    # 2.3 Segmento
     segs_disp = sorted(df_plano["Segmento"].dropna().unique().tolist())
     segs_sel = st.multiselect("Segmento", segs_disp, default=segs_disp)
     df_filt = df_plano[df_plano["Segmento"].isin(segs_sel)]
 
+    # 2.4 Estratégia
     ests_disp = sorted(df_filt["Estratégia"].dropna().unique().tolist())
     ests_sel = st.multiselect("Estratégia", ests_disp, default=ests_disp)
     df_filt = df_filt[df_filt["Estratégia"].isin(ests_sel)]
+
+    # 2.5 Ativo (Fundo ou NTN-B)
+    ativos_disp = sorted(df_filt["Ativo_Filtro"].dropna().unique().tolist())
+    ativos_sel = st.multiselect(
+        "Ativo (Fundo / NTN-B)",
+        options=ativos_disp,
+        default=[],
+        placeholder="Todos os ativos",
+    )
+    if ativos_sel:
+        df_filt = df_filt[df_filt["Ativo_Filtro"].isin(ativos_sel)]
+
+# Rótulo amigável para o recorte atual de Planos/Modalidade
+planos_ativos = sorted(df_plano["plano_xml"].dropna().unique().tolist())
+if len(planos_ativos) == 1:
+    titulo_recorte = planos_ativos[0]
+elif len(planos_sel) > 1:
+    titulo_recorte = f"{len(planos_sel)} Planos Selecionados"
+elif len(mods_sel) < len(mods_presentes) and mods_sel:
+    titulo_recorte = f"Modalidade: {', '.join(mods_sel)} ({len(planos_ativos)} planos)"
+else:
+    titulo_recorte = f"PREVISC (Consolidado — {len(planos_ativos)} planos)"
 
 # --- ABAS DO SISTEMA ---
 tab_pos, tab_rent, tab_cotas, tab_risco, tab_radar = st.tabs([
@@ -196,7 +229,7 @@ with tab_pos:
     c1.metric("Posição XML", data_xml_str)
     c2.metric("Posição ERP (Empréstimos)", data_erp_str)
     c3.metric("Total Investimentos", f"R$ {total_fin:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
-    c4.metric("Planos XML", df_headers["codcart"].nunique())
+    c4.metric("Planos no Filtro", len(planos_ativos))
     c5.metric("Cupom Médio NTN-B", f"IPCA + {cupom_medio:.2f}%")
 
     st.divider()
@@ -260,7 +293,7 @@ with tab_pos:
                 values="financeiro",
                 color="Segmento",
                 color_discrete_map=CORES_SEGMENTO,
-                title="Alocação por Ativo (Todos os Ativos — Área Proporcional)",
+                title=f"Alocação por Ativo — {titulo_recorte}",
             )
             fig_ativo.update_traces(
                 texttemplate="<b>%{label}</b><br>R$ %{value:,.0f}<br>%{percentRoot:.1%}",
@@ -274,12 +307,12 @@ with tab_pos:
                 names="Nome do Ativo",
                 values="financeiro",
                 hole=0.4,
-                title="Alocação por Ativo (Todos os Ativos — Pizza)",
+                title=f"Alocação por Ativo — {titulo_recorte}",
             )
             fig_ativo.update_traces(textposition="inside", textinfo="percent+label")
             fig_ativo.update_layout(height=520, showlegend=True)
 
-        else:  # Barras
+        else:
             df_chart_ativo = df_tab.sort_values("financeiro", ascending=True).copy()
             df_chart_ativo["Rótulo"] = df_chart_ativo.apply(
                 lambda r: f"R$ {r['R$ Milhões']:,.1f}M ({r['% Total']:.1f}%)", axis=1
@@ -292,7 +325,7 @@ with tab_pos:
                 color_discrete_map=CORES_SEGMENTO,
                 orientation="h",
                 text="Rótulo",
-                title="Alocação por Ativo (Todos os Ativos — R$ Milhões)",
+                title=f"Alocação por Ativo (R$ Milhões) — {titulo_recorte}",
             )
             fig_ativo.update_traces(textposition="outside")
             fig_ativo.update_layout(
@@ -316,14 +349,18 @@ with tab_pos:
 
     if not df_erp_contas.empty:
         with st.expander("📋 Outras Contas do ERP (Conciliação Contábil / Dívida / Contingências / Taxa Adm)"):
-            if plano_sel == "PREVISC (Consolidado)":
+            todos_selecionados = (not planos_sel) and (len(mods_sel) == len(mods_presentes))
+            if todos_selecionados:
                 df_erp_view = df_erp_contas[df_erp_contas["perfil_erp"] == "CONSOLIDADO"]
             else:
-                df_erp_view = df_erp_contas[df_erp_contas["plano_xml"] == plano_sel]
+                df_erp_view = df_erp_contas[df_erp_contas["plano_xml"].isin(planos_ativos)]
 
-            df_erp_sint = df_erp_view[df_erp_view["cod_conta"].str.endswith(".00.00")][
-                ["cod_conta", "conta", "saldo_anterior", "movimento", "saldo_atual"]
-            ]
+            df_erp_sint = (
+                df_erp_view[df_erp_view["cod_conta"].str.endswith(".00.00")]
+                .groupby(["cod_conta", "conta"], as_index=False)[["saldo_anterior", "movimento", "saldo_atual"]]
+                .sum()
+                .sort_values("cod_conta")
+            )
             st.dataframe(
                 df_erp_sint.style.format({
                     "saldo_anterior": "R$ {:,.2f}",
@@ -350,13 +387,12 @@ with tab_cotas:
 # ABA 4: POLÍTICAS 2027 & RISCO
 # ==============================================================================
 with tab_risco:
-    st.subheader(f"Política de Investimentos 2027–2031 — {plano_sel}")
+    st.subheader(f"Política de Investimentos 2027–2031 — {titulo_recorte}")
 
-    pol = obter_politica_plano(plano_sel, df_pos)
+    pol = obter_politica_plano(df_plano)
     pl_plano = df_plano["financeiro"].sum()
     vol_atual, ret_atual, df_risco_est = calcular_risco_carteira(df_plano)
 
-    # Monta tabela de enquadramento por segmento (sempre usando o plano inteiro, sem filtro de segmento)
     aloc_seg = df_plano.groupby("Segmento")["financeiro"].sum().to_dict()
     linhas_enq = []
     qtd_alertas = 0
@@ -391,7 +427,6 @@ with tab_risco:
 
     df_enq = pd.DataFrame(linhas_enq)
 
-    # KPIs de Política e Risco
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Referência / Meta 2027", f"{pol['meta']*100:.2f}% a.a.", pol["meta_desc"])
     k2.metric(
@@ -414,7 +449,6 @@ with tab_risco:
 
     st.divider()
 
-    # Gráfico Comparativo: Atual vs Objetivo PI 2027
     fig_pi = go.Figure()
     fig_pi.add_trace(go.Bar(
         name="Posição Atual (%)",
@@ -439,7 +473,6 @@ with tab_risco:
     )
     st.plotly_chart(fig_pi, use_container_width=True)
 
-    # Tabela de Enquadramento
     st.subheader("Tabela de Enquadramento e Excedente Financeiro")
     st.dataframe(
         df_enq.style.format({
@@ -456,7 +489,6 @@ with tab_risco:
         hide_index=True,
     )
 
-    # Detalhamento do Cálculo de Risco por Estratégia
     with st.expander("📐 Detalhamento de Volatilidade e Retorno Esperado por Estratégia (Aditus 2027)"):
         if not df_risco_est.empty:
             st.dataframe(
@@ -469,19 +501,19 @@ with tab_risco:
                 use_container_width=True,
                 hide_index=True,
             )
+
 # ==============================================================================
-# ABA 5: RADAR DE ENQUADRAMENTO (TODOS OS PLANOS DE UMA VEZ)
+# ABA 5: RADAR DE ENQUADRAMENTO (RESPEITA MODALIDADE E PLANOS SELECIONADOS)
 # ==============================================================================
 with tab_radar:
-    st.subheader("🚦 Radar Geral de Enquadramento — Todos os Planos (PI 2027–2031)")
+    st.subheader(f"🚦 Radar Geral de Enquadramento — {titulo_recorte}")
 
-    planos_unicos = sorted(df_pos["plano_xml"].dropna().unique().tolist())
     linhas_radar = []
-
-    for p in planos_unicos:
-        df_p = df_pos[df_pos["plano_xml"] == p]
+    for p in planos_ativos:
+        df_p = df_plano[df_plano["plano_xml"] == p]
         pl_p = df_p["financeiro"].sum()
-        pol_p = obter_politica_plano(p, df_pos)
+        mod_p = df_p["Modalidade"].iloc[0] if not df_p.empty else "-"
+        pol_p = obter_politica_plano(df_p)
         vol_p, ret_p, _ = calcular_risco_carteira(df_p)
 
         aloc_p = df_p.groupby("Segmento")["financeiro"].sum().to_dict()
@@ -504,8 +536,7 @@ with tab_radar:
                 sinal = "+" if (pct_s - obj) > 0 else ""
                 alertas_atencao.append(f"{seg} ({sinal}{(pct_s - obj)*100:.1f} p.p. do Obj)")
 
-        # Verifica se a volatilidade atual supera a volatilidade esperada da PI 2027
-        vol_acima = (vol_p - pol_p["vol_esp"]) > 0.0005  # tolerância de 0,05 p.p.
+        vol_acima = (vol_p - pol_p["vol_esp"]) > 0.0005
         if vol_acima:
             alertas_atencao.append(f"Vol. acima da PI ({vol_p*100:.2f}% > {pol_p['vol_esp']*100:.2f}%)")
 
@@ -525,6 +556,7 @@ with tab_radar:
         linhas_radar.append({
             "_prioridade": prioridade,
             "Status": status_geral,
+            "Modalidade": mod_p,
             "Plano": p,
             "PL (R$ Mi)": pl_p / 1e6,
             "Renda Fixa (%)": pcts_seg.get("Renda Fixa", 0.0),
@@ -540,7 +572,6 @@ with tab_radar:
 
     df_radar = pd.DataFrame(linhas_radar).sort_values(["_prioridade", "PL (R$ Mi)"], ascending=[True, False])
 
-    # KPIs de resumo no topo
     qtd_total = len(df_radar)
     qtd_desenq = (df_radar["Status"] == "🔴 Desenquadrado").sum()
     qtd_atencao = (df_radar["Status"] == "🟡 Atenção").sum()
@@ -554,7 +585,6 @@ with tab_radar:
 
     st.divider()
 
-    # Filtro rápido para focar só nos alertas
     filtro_status = st.radio(
         "Exibir:",
         ["Todos os Planos", "Apenas Alertas (Desenquadrados + Atenção)", "Apenas Desenquadrados"],
@@ -569,7 +599,6 @@ with tab_radar:
 
     cols_exibir = [c for c in df_radar_view.columns if c != "_prioridade"]
 
-    # Destaque suave nas linhas conforme o status
     def _colorir_status(row):
         if row["Status"] == "🔴 Desenquadrado":
             return ["background-color: #FDECEC"] * len(row)
@@ -596,7 +625,6 @@ with tab_radar:
         height=560,
     )
 
-    # Gráfico comparativo de Volatilidade (Atual vs PI 2027) de todos os planos
     st.divider()
     df_vol_chart = df_radar.sort_values("Desvio Vol. (p.p.)", ascending=False)
     fig_vol_all = go.Figure()
@@ -614,7 +642,7 @@ with tab_radar:
     ))
     fig_vol_all.update_layout(
         barmode="group",
-        title="Comparativo de Risco: Volatilidade Atual vs. PI 2027 (Todos os Planos)",
+        title="Comparativo de Risco: Volatilidade Atual vs. PI 2027",
         yaxis_title="Volatilidade (% a.a.)",
         xaxis_tickangle=-45,
         height=460,

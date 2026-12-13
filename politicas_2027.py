@@ -109,13 +109,17 @@ def _get_corr_matrix() -> pd.DataFrame:
     return pd.DataFrame(mat, index=_CORR_ORDEM, columns=_CORR_ORDEM)
 
 
-def obter_politica_plano(plano_sel: str, df_pos_total: pd.DataFrame) -> dict:
-    """Retorna a política do plano selecionado ou calcula a política consolidada ponderada pelo PL."""
-    if plano_sel != "PREVISC (Consolidado)" and plano_sel in POLITICAS_2027:
-        return POLITICAS_2027[plano_sel]
+def obter_politica_plano(df_plano: pd.DataFrame) -> dict:
+    """
+    Retorna a política do plano selecionado (se houver apenas 1)
+    ou calcula a política consolidada ponderada pelo PL dos planos filtrados.
+    """
+    planos_presentes = df_plano["plano_xml"].dropna().unique().tolist()
 
-    # Modo Consolidado: pondera os objetivos, metas e volatilidades pelo financeiro atual de cada plano
-    pl_por_plano = df_pos_total.groupby("plano_xml")["financeiro"].sum()
+    if len(planos_presentes) == 1 and planos_presentes[0] in POLITICAS_2027:
+        return POLITICAS_2027[planos_presentes[0]]
+
+    pl_por_plano = df_plano.groupby("plano_xml")["financeiro"].sum()
     pl_total = pl_por_plano.sum()
     if pl_total <= 0:
         return POLITICAS_2027["PREVISC-PGA"]
@@ -139,7 +143,7 @@ def obter_politica_plano(plano_sel: str, df_pos_total: pd.DataFrame) -> dict:
             segs_cons[s][3] = leg
 
     return {
-        "meta_desc": "Consolidado (Ponderado pelo PL)",
+        "meta_desc": f"Ponderado pelo PL ({len(planos_presentes)} planos)",
         "meta": meta_cons,
         "ret_esp": ret_cons,
         "vol_esp": vol_cons,

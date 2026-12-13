@@ -1,6 +1,15 @@
 import xml.etree.ElementTree as ET
 import pandas as pd
 
+COLS_POS = [
+    "codcart", "plano_xml", "dtposicao", "tipo_xml", "isin",
+    "chave_ativo", "quantidade", "pu", "financeiro", "cupom", "dtvencimento",
+]
+COLS_HDR = [
+    "codcart", "plano_xml", "dtposicao", "patliq",
+    "valorativos", "valorreceber", "valorpagar",
+]
+
 
 def _get_text(elem, tag, default=""):
     node = elem.find(tag)
@@ -16,22 +25,27 @@ def _get_float(elem, tag, default=0.0):
 
 
 def parse_anbima_xmls(uploaded_files) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Lê uma lista de arquivos XML (padrão ANBIMA 4.01) e retorna:
-    - df_posicoes: detalhe de títulos públicos e cotas por plano
-    - df_headers: resumo do patrimônio líquido (PL) de cada plano
-    """
+    """Lê arquivos XML (padrão ANBIMA 4.01) de planos (<carteira>)."""
     posicoes = []
     headers = []
 
     for file in uploaded_files:
-        tree = ET.parse(file)
-        root = tree.getroot()
+        try:
+            if hasattr(file, "seek"):
+                file.seek(0)
+            tree = ET.parse(file)
+            root = tree.getroot()
+        except Exception:
+            continue
+
         carteira = root.find("carteira")
         if carteira is None:
             continue
 
         header = carteira.find("header")
+        if header is None:
+            continue
+
         codcart = _get_text(header, "codcart")
         nome_plano = _get_text(header, "nome")
         dtposicao = _get_text(header, "dtposicao")
@@ -91,4 +105,6 @@ def parse_anbima_xmls(uploaded_files) -> tuple[pd.DataFrame, pd.DataFrame]:
                 "dtvencimento": "",
             })
 
-    return pd.DataFrame(posicoes), pd.DataFrame(headers)
+    df_pos = pd.DataFrame(posicoes, columns=COLS_POS)
+    df_hdr = pd.DataFrame(headers, columns=COLS_HDR)
+    return df_pos, df_hdr
