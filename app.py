@@ -1,3 +1,5 @@
+import io
+import os
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -23,14 +25,34 @@ render_cabecalho("PREVISC — Sistema de Investimentos")
 if "xml_uploader_key" not in st.session_state:
     st.session_state.xml_uploader_key = 0
 
-st.title("📊 Sistema de Acompanhamento de Investimentos")
-
 if "rede_xml_paths" not in st.session_state:
     st.session_state.rede_xml_paths = []
 if "rede_erp_path" not in st.session_state:
     st.session_state.rede_erp_path = None
 if "rede_msg" not in st.session_state:
     st.session_state.rede_msg = ""
+
+@st.cache_data(show_spinner="Lendo XMLs dos planos...")
+def carregar_xmls_cached(itens: tuple):
+    fontes = []
+    for item in itens:
+        if item[0] == "path":
+            fontes.append(item[1])
+        else:
+            buf = io.BytesIO(item[2])
+            buf.name = item[1]
+            fontes.append(buf)
+    return parse_anbima_xmls(fontes)
+
+
+@st.cache_data(show_spinner="Lendo relatório do ERP (PDF/Excel)...")
+def carregar_erp_cached(item: tuple):
+    if item[0] == "path":
+        fonte = item[1]
+    else:
+        fonte = io.BytesIO(item[2])
+        fonte.name = item[1]
+    return parse_erp_posicao(fonte)
 
 # --- SIDEBAR: UPLOAD ---
 with st.sidebar:
@@ -92,25 +114,43 @@ if not xml_fonte:
     st.stop()
 
 # 1. Processa XMLs
-df_pos_raw, df_headers = parse_anbima_xmls(xml_fonte)
+# 1. Processa XMLs (com cache)
+if xml_files:
+    itens_xml = tuple(("bytes", f.name, f.getvalue()) for f in xml_files)
+else:
+    itens_xml = tuple(("path", p, os.path.getmtime(p)) for p in st.session_state.rede_xml_paths)
 
-# 2. Processa ERP (manual tem prioridade; senão usa o PDF encontrado na rede)
+df_pos_raw, df_headers = carregar_xmls_cached(itens_xml)
+
+if df_pos_raw.empty:
+    st.warning("Os arquivos XML encontrados não possuem estrutura `<carteira>` (planos).")
+    st.stop()
+
+# 2. Processa ERP (com cache)
 df_erp_contas = pd.DataFrame()
 data_erp_str = "Não carregado"
-erp_fonte = erp_pos_file if erp_pos_file is not None else st.session_state.rede_erp_path
 
-if erp_fonte is not None:
-    df_erp_contas, df_emp, data_erp_str = parse_erp_posicao(erp_fonte)
+if erp_pos_file is not None:
+    item_erp = ("bytes", erp_pos_file.name, erp_pos_file.getvalue())
+    df_erp_contas, df_emp, data_erp_str = carregar_erp_cached(item_erp)
     if not df_emp.empty:
         df_pos_raw = pd.concat([df_pos_raw, df_emp], ignore_index=True)
-
-
+elif st.session_state.rede_erp_path is not None:
+    p_erp = st.session_state.rede_erp_path
+    item_erp = ("path", p_erp, os.path.getmtime(p_erp))
+    df_erp_contas, df_emp, data_erp_str = carregar_erp_cached(item_erp)
+    if not df_emp.empty:
+        df_pos_raw = pd.concat([df_pos_raw, df_emp], ignore_index=True)
+        
 # 3. Classifica todos os ativos pelo cadastro interno
 df_pos = classificar_posicoes(df_pos_raw)
 
 sem_cadastro = df_pos[df_pos["Segmento"].isna()]["isin"].unique()
 if len(sem_cadastro) > 0:
     st.warning(f"⚠️ {len(sem_cadastro)} ISIN(s) sem cadastro em `cadastro_ativos.py`: {', '.join(sem_cadastro)}")
+
+
+
 
 # --- SIDEBAR: FILTROS ---
 with st.sidebar:
